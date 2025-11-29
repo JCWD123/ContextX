@@ -182,3 +182,16 @@ prompt.txt
 reports
 reports-old
 src/test/questions*
+
+.cursorrules
+.cursor-mcp-config-example.json
+cursor-mcp-config.json
+cursor-mcp-setup.json
+new-mcp-config.json
+wsl-mcp-config.json
+check_db.js
+test-mcp.js
+UPDATE_MCP_CONFIG.sh
+*.md
+!README.md
+

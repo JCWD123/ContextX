@@ -1,0 +1,201 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "windows"]
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// 技术栈分类表
+model TechStack {
+  id          String   @id @default(uuid())
+  category    String   // frontend/backend/mobile/desktop
+  framework   String   // React/Vue3/Angular/Next.js等
+  language    String   // JavaScript/TypeScript/Python等
+  version     String?  // 框架版本
+  subCategory String?  // 子分类(SSR/SPA/Hybrid等)
+  createdAt   DateTime @default(now())
+
+  // 关联
+  projects    Project[]
+  experiences Experience[]
+
+  @@index([category, framework])
+  @@map("tech_stacks")
+}
+
+// 项目表
+model Project {
+  id           String    @id @default(uuid())
+  name         String
+  path         String    @unique // 项目路径唯一
+  techStackId  String
+  description  String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  // 关联
+  techStack     TechStack      @relation(fields: [techStackId], references: [id], onDelete: Cascade)
+  conversations Conversation[]
+
+  @@index([techStackId])
+  @@map("projects")
+}
+
+// 对话会话表
+model Conversation {
+  id            String   @id @default(uuid())
+  projectId     String?
+  sessionId     String   @unique // AI工具提供的会话ID
+  title         String
+  status        String   @default("in_progress") // in_progress/completed/failed
+  startedAt     DateTime @default(now())
+  endedAt       DateTime?
+  totalTurns    Int      @default(0)
+  hasError      Boolean  @default(false)
+  errorResolved Boolean  @default(false)
+  analysis      String?  // JSON formatted analysis (bugs, features, stack)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // 关联
+  project   Project?   @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  messages  Message[]
+  errors    Error[]
+  solutions Solution[]
+
+  @@index([projectId, startedAt])
+  @@index([sessionId])
+  @@index([hasError, errorResolved])
+  @@map("conversations")
+}
+
+// 消息表
+model Message {
+  id             String   @id @default(uuid())
+  conversationId String
+  role           String   // user/assistant/system
+  content        String   // 消息内容
+  turnNumber     Int      // 轮次编号
+  timestamp      DateTime @default(now())
+  metadata       String?  // JSON格式的元数据(token数、模型等)
+  createdAt      DateTime @default(now())
+
+  // 关联
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  errors       Error[]
+
+  @@index([conversationId, turnNumber])
+  @@index([timestamp])
+  @@map("messages")
+}
+
+// 错误记录表
+model Error {
+  id             String   @id @default(uuid())
+  conversationId String
+  messageId      String?
+  errorType      String   // syntax/runtime/build/type等
+  errorMessage   String   // 错误信息
+  stackTrace     String?  // 堆栈信息
+  filePath       String?  // 文件路径
+  lineNumber     Int?     // 行号
+  severity       String   @default("medium") // low/medium/high/critical
+  isResolved     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  // 关联
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message      Message?     @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  solutions    Solution[]
+
+  @@index([conversationId, isResolved])
+  @@index([errorType])
+  @@index([createdAt])
+  @@map("errors")
+}
+
+// 解决方案表
+model Solution {
+  id                   String   @id @default(uuid())
+  errorId              String
+  conversationId       String
+  solutionSummary      String   // 解决方案摘要
+  codeChanges          String?  // JSON格式的代码变更
+  steps                String?  // JSON格式的解决步骤
+  success              Boolean  @default(false)
+  attemptsCount        Int      @default(1)
+  timeToSolveMinutes   Int?     // 解决耗时(分钟)
+  createdAt            DateTime @default(now())
+
+  // 关联
+  error        Error        @relation(fields: [errorId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  experiences  Experience[]
+
+  @@index([errorId])
+  @@index([conversationId])
+  @@index([success])
+  @@map("solutions")
+}
+
+// 经验总结表
+model Experience {
+  id                  String   @id @default(uuid())
+  techStackId         String
+  solutionId          String?
+  title               String
+  category            String   // setup/debug/optimization/pattern等
+  problemDescription  String   // 问题描述
+  solutionDescription String   // 解决方案描述
+  codeSnippet         String?  // 代码片段
+  keywords            String   // JSON格式的关键词列表
+  relevanceScore      Float    @default(1.0) // 相关性评分(AI评估)
+  usageCount          Int      @default(0) // 使用次数
+  helpfulCount        Int      @default(0) // 有帮助计数
+  embedding           String?  // JSON格式的向量嵌入(用于语义搜索)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  // 关联
+  techStack      TechStack        @relation(fields: [techStackId], references: [id], onDelete: Cascade)
+  solution       Solution?        @relation(fields: [solutionId], references: [id], onDelete: SetNull)
+  experienceTags ExperienceTag[]
+
+  @@index([techStackId, category])
+  @@index([relevanceScore])
+  @@index([createdAt])
+  @@map("experiences")
+}
+
+// 标签表
+model Tag {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  category  String   // 标签类别
+  createdAt DateTime @default(now())
+
+  // 关联
+  experienceTags ExperienceTag[]
+
+  @@index([name])
+  @@index([category])
+  @@map("tags")
+}
+
+// 经验和标签的多对多关系表
+model ExperienceTag {
+  experienceId String
+  tagId        String
+
+  experience Experience @relation(fields: [experienceId], references: [id], onDelete: Cascade)
+  tag        Tag        @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([experienceId, tagId])
+  @@map("experience_tags")
+}

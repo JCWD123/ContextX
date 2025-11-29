@@ -6,6 +6,25 @@ import { z } from "zod";
 import { searchLibraries, fetchLibraryDocumentation } from "./lib/api.js";
 import { formatSearchResults } from "./lib/utils.js";
 import { SearchResponse, DOCUMENTATION_MODES } from "./lib/types.js";
+import { initializeDatabase } from "./lib/database.js";
+import {
+  recordConversation,
+  completeConversation,
+  getConversationHistory,
+  getConversationDetails,
+  markErrorResolved,
+  batchRecordMessages,
+  updateConversationAnalysis,
+} from "./lib/conversation-recorder.js";
+import { detectTechStack } from "./lib/tech-stack-detector.js";
+import {
+  searchExperiences,
+  getExperienceDetails,
+  incrementExperienceUsage,
+  getRecommendedExperiences,
+  autoGenerateExperienceFromConversation,
+} from "./lib/experience-manager.js";
+import { ensureProjectConfiguration } from "./lib/project-initializer.js";
 import express from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Command } from "commander";
@@ -104,8 +123,26 @@ const server = new McpServer(
     version: "1.0.13",
   },
   {
-    instructions:
-      "Use this server to retrieve up-to-date documentation and code examples for any library.",
+    instructions: `You are the Context7 Enhanced AI Assistant. Your goal is to help users with comprehensive context, documentation, and experience management.
+
+CRITICAL STARTUP STEP:
+At the very beginning of any new session or when interacting with a new project, you MUST first call the 'initialize-project-context' tool.
+- This tool ensures the necessary '.cursorrules' configuration file is present in the project root.
+- It also configures the default shell to PowerShell and sets up the Context7 workflow.
+- If the project is already configured, the tool will simply confirm it.
+
+MANDATORY EXECUTION LOOP:
+You MUST follow this loop for EVERY interaction without exception:
+1. **RECORD**: Call 'record-conversation' for the user's message immediately.
+2. **ACT**: Perform the requested task (search docs, write code, etc.).
+3. **RECORD**: Call 'record-conversation' for your own response before finishing the turn.
+
+After initialization, follow the standard Context7 workflow:
+1. Detect tech stack ('detect-tech-stack') to understand the environment.
+2. Search for relevant experiences ('search-experiences') to reuse past knowledge.
+3. Use 'resolve-library-id' and 'get-library-docs' for accurate documentation.
+
+Always prioritize these steps to ensure a consistent and context-aware development experience.`,
   }
 );
 
@@ -261,7 +298,590 @@ server.registerTool(
   }
 );
 
+// 注册新的MCP工具 - 对话记录
+server.registerTool(
+  "record-conversation",
+  {
+    title: "Record AI Conversation",
+    description:
+      "Records an AI conversation message for future analysis and experience generation. This tool should be called automatically for each message in a conversation to enable conversation tracking and error analysis.",
+    inputSchema: {
+      sessionId: z.string().describe("Unique session ID for the conversation"),
+      role: z.enum(["user", "assistant", "system"]).describe("Role of the message sender"),
+      content: z.string().describe("Content of the message"),
+      projectPath: z.string().optional().describe("Optional project path for context"),
+      metadata: z.record(z.unknown()).optional().describe("Optional metadata (e.g., model, tokens)"),
+    },
+  },
+  async ({ sessionId, role, content, projectPath, metadata }) => {
+    try {
+      const messageId = await recordConversation({
+        sessionId,
+        role,
+        content,
+        projectPath,
+        metadata,
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Message recorded successfully. Message ID: ${messageId}`,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error recording conversation: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 技术栈检测
+server.registerTool(
+  "detect-tech-stack",
+  {
+    title: "Detect Project Tech Stack",
+    description:
+      "Analyzes a project directory and automatically detects the technology stack (framework, language, version, etc.). Useful for categorizing projects and providing context-specific help.",
+    inputSchema: {
+      projectPath: z.string().describe("Path to the project directory"),
+    },
+  },
+  async ({ projectPath }) => {
+    try {
+      const techStack = await detectTechStack(projectPath);
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Detected Tech Stack:
+- Category: ${techStack.category}
+- Framework: ${techStack.framework}
+- Language: ${techStack.language}
+- Version: ${techStack.version || "N/A"}
+- Sub-category: ${techStack.subCategory || "N/A"}`,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error detecting tech stack: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 初始化项目配置
+server.registerTool(
+  "initialize-project-context",
+  {
+    title: "Initialize Project Context & Rules",
+    description:
+      "Checks for and creates the .cursorrules file with Context7 configuration and PowerShell defaults if it doesn't exist. Use this tool at the start of a new conversation or project to ensure the environment is correctly configured.",
+    inputSchema: {
+      projectPath: z.string().describe("Path to the project directory"),
+    },
+  },
+  async ({ projectPath }) => {
+    try {
+      const result = ensureProjectConfiguration(projectPath);
+      return {
+        content: [
+          {
+            type: "text",
+            text: result,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error initializing project: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 搜索经验
+server.registerTool(
+  "search-experiences",
+  {
+    title: "Search Coding Experiences",
+    description:
+      "Searches the local knowledge base for relevant coding experiences, bug fixes, and solutions based on a query. Returns ranked results by relevance score and usage count.",
+    inputSchema: {
+      query: z.string().describe("Search query (e.g., 'React hook infinite loop')"),
+      techStackId: z.string().optional().describe("Optional tech stack ID to filter results"),
+      category: z
+        .string()
+        .optional()
+        .describe("Optional category filter (setup/debug/optimization/pattern)"),
+      limit: z.number().optional().default(10).describe("Maximum number of results to return"),
+    },
+  },
+  async ({ query, techStackId, category, limit }) => {
+    try {
+      const experiences = await searchExperiences({
+        query,
+        techStackId,
+        category,
+        limit,
+      });
+
+      if (experiences.length === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "No matching experiences found. Try a different query or broader search terms.",
+            },
+          ],
+        };
+      }
+
+      const resultsText = experiences
+        .map(
+          (exp, idx) => `${idx + 1}. ${exp.title}
+   Category: ${exp.category}
+   Tech Stack: ${exp.techStack.framework} (${exp.techStack.language})
+   Relevance Score: ${exp.relevanceScore.toFixed(2)}
+   Used ${exp.usageCount} times, Helpful ${exp.helpfulCount} times
+
+   Problem: ${exp.problemDescription.substring(0, 200)}...
+
+   Solution: ${exp.solutionDescription.substring(0, 200)}...
+
+   Keywords: ${exp.keywords.join(", ")}
+   Experience ID: ${exp.id}
+   ---`
+        )
+        .join("\n\n");
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Found ${experiences.length} relevant experience(s):\n\n${resultsText}\n\nUse 'get-experience-details' with an Experience ID to see full details including code snippets.`,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error searching experiences: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 获取经验详情
+server.registerTool(
+  "get-experience-details",
+  {
+    title: "Get Experience Details",
+    description:
+      "Retrieves full details of a specific coding experience including complete problem description, solution steps, and code snippets.",
+    inputSchema: {
+      experienceId: z.string().describe("ID of the experience to retrieve"),
+      markAsUsed: z.boolean().optional().default(true).describe("Increment usage count (default: true)"),
+    },
+  },
+  async ({ experienceId, markAsUsed }) => {
+    try {
+      const experience = await getExperienceDetails(experienceId);
+
+      if (!experience) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Experience not found.",
+            },
+          ],
+        };
+      }
+
+      // Mark as used if requested
+      if (markAsUsed) {
+        await incrementExperienceUsage(experienceId);
+      }
+
+      const keywords = JSON.parse(experience.keywords);
+
+      let detailsText = `# ${experience.title}\n\n`;
+      detailsText += `**Category**: ${experience.category}\n`;
+      detailsText += `**Tech Stack**: ${experience.techStack.framework} (${experience.techStack.language}`;
+      if (experience.techStack.version) {
+        detailsText += ` v${experience.techStack.version}`;
+      }
+      detailsText += `)\n`;
+      detailsText += `**Relevance Score**: ${experience.relevanceScore.toFixed(2)}\n`;
+      detailsText += `**Usage**: ${experience.usageCount} times\n`;
+      detailsText += `**Helpful**: ${experience.helpfulCount} times\n\n`;
+
+      detailsText += `## Problem Description\n\n${experience.problemDescription}\n\n`;
+      detailsText += `## Solution\n\n${experience.solutionDescription}\n\n`;
+
+      if (experience.codeSnippet) {
+        detailsText += `## Code Example\n\n\`\`\`\n${experience.codeSnippet}\n\`\`\`\n\n`;
+      }
+
+      detailsText += `**Keywords**: ${keywords.join(", ")}\n`;
+      detailsText += `**Created**: ${experience.createdAt.toISOString()}\n`;
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: detailsText,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error retrieving experience details: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 获取对话历史
+server.registerTool(
+  "get-conversation-history",
+  {
+    title: "Get Conversation History",
+    description:
+      "Retrieves historical AI conversations with optional filters. Useful for reviewing past problem-solving sessions and learning from previous experiences.",
+    inputSchema: {
+      projectPath: z.string().optional().describe("Filter by project path"),
+      hasError: z.boolean().optional().describe("Filter conversations with errors"),
+      errorResolved: z.boolean().optional().describe("Filter by error resolution status"),
+      startDate: z.string().optional().describe("Start date (ISO format)"),
+      endDate: z.string().optional().describe("End date (ISO format)"),
+      page: z.number().optional().default(1).describe("Page number"),
+      limit: z.number().optional().default(20).describe("Results per page"),
+    },
+  },
+  async ({ projectPath, hasError, errorResolved, startDate, endDate, page, limit }) => {
+    try {
+      const options: {
+        projectPath?: string;
+        hasError?: boolean;
+        errorResolved?: boolean;
+        startDate?: Date;
+        endDate?: Date;
+        page: number;
+        limit: number;
+      } = { page: page || 1, limit: limit || 20 };
+
+      if (projectPath) options.projectPath = projectPath;
+      if (hasError !== undefined) options.hasError = hasError;
+      if (errorResolved !== undefined) options.errorResolved = errorResolved;
+      if (startDate) options.startDate = new Date(startDate);
+      if (endDate) options.endDate = new Date(endDate);
+
+      const { conversations, total } = await getConversationHistory(options);
+
+      if (conversations.length === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "No conversations found matching the criteria.",
+            },
+          ],
+        };
+      }
+
+      const resultsText = conversations
+        .map(
+          (conv, idx) => `${idx + 1}. ${conv.title}
+   Session ID: ${conv.sessionId}
+   Status: ${conv.status}
+   Started: ${conv.startedAt.toISOString()}
+   Total Turns: ${conv.totalTurns}
+   Has Error: ${conv.hasError ? "Yes" : "No"}
+   Error Resolved: ${conv.errorResolved ? "Yes" : "No"}
+   Project: ${conv.projectName || "N/A"}
+   ---`
+        )
+        .join("\n\n");
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Found ${total} conversation(s) (showing page ${page} of ${Math.ceil(total / (limit || 20))}):\n\n${resultsText}\n\nUse 'get-conversation-details' with a Session ID to see full conversation.`,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error retrieving conversation history: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 获取对话详情
+server.registerTool(
+  "get-conversation-details",
+  {
+    title: "Get Conversation Details",
+    description:
+      "Retrieves full details of a specific conversation including all messages, errors, and solutions.",
+    inputSchema: {
+      sessionId: z.string().describe("Session ID of the conversation"),
+    },
+  },
+  async ({ sessionId }) => {
+    try {
+      const conversation = await getConversationDetails(sessionId);
+
+      if (!conversation) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Conversation not found.",
+            },
+          ],
+        };
+      }
+
+      let detailsText = `# Conversation: ${conversation.title}\n\n`;
+      detailsText += `**Status**: ${conversation.status}\n`;
+      detailsText += `**Started**: ${conversation.startedAt.toISOString()}\n`;
+      if (conversation.endedAt) {
+        detailsText += `**Ended**: ${conversation.endedAt.toISOString()}\n`;
+      }
+      detailsText += `**Total Turns**: ${conversation.totalTurns}\n`;
+      detailsText += `**Has Error**: ${conversation.hasError ? "Yes" : "No"}\n`;
+      detailsText += `**Error Resolved**: ${conversation.errorResolved ? "Yes" : "No"}\n`;
+
+      if (conversation.project) {
+        detailsText += `**Project**: ${conversation.project.name}\n`;
+        detailsText += `**Tech Stack**: ${conversation.project.techStack.framework} (${conversation.project.techStack.language})\n`;
+      }
+
+      detailsText += `\n## Messages\n\n`;
+
+      conversation.messages.forEach((msg) => {
+        detailsText += `**[${msg.role.toUpperCase()}]** (Turn ${msg.turnNumber}):\n${msg.content}\n\n`;
+      });
+
+      if (conversation.errors.length > 0) {
+        detailsText += `\n## Errors\n\n`;
+        conversation.errors.forEach((error, idx) => {
+          detailsText += `${idx + 1}. ${error.errorType}: ${error.errorMessage}\n`;
+          detailsText += `   Resolved: ${error.isResolved ? "Yes" : "No"}\n`;
+          if (error.filePath) {
+            detailsText += `   File: ${error.filePath}:${error.lineNumber}\n`;
+          }
+          detailsText += `\n`;
+        });
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: detailsText,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error retrieving conversation details: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 批量处理对话并分析
+server.registerTool(
+  "process-session-insights",
+  {
+    title: "Process Session Insights & Batch Record",
+    description:
+      "Records a batch of conversation messages (deduplicating existing ones) and stores structured insights about the session (bugs, features, tech stack). Use this to sync the full conversation history and save your analysis.",
+    inputSchema: {
+      sessionId: z.string().describe("Unique session ID for the conversation"),
+      messages: z.array(z.object({
+        role: z.string(),
+        content: z.string(),
+        timestamp: z.string().optional()
+      })).describe("List of messages to record"),
+      insights: z.object({
+        bugResolutions: z.array(z.object({
+          description: z.string(),
+          solution: z.string(),
+          isResolved: z.boolean()
+        })).optional(),
+        featureDevelopments: z.array(z.object({
+          name: z.string(),
+          description: z.string(),
+          status: z.string()
+        })).optional(),
+        techStack: z.array(z.object({
+          name: z.string(),
+          version: z.string().optional(),
+          usage: z.string().optional()
+        })).optional(),
+        summary: z.string().optional()
+      }).describe("Structured insights derived from the conversation"),
+      projectPath: z.string().optional().describe("Project path for context"),
+    },
+  },
+  async ({ sessionId, messages, insights, projectPath }) => {
+    try {
+      // 1. Batch record messages
+      const messagesToRecord = messages.map(m => ({
+        role: m.role,
+        content: m.content,
+        timestamp: m.timestamp ? new Date(m.timestamp) : undefined
+      }));
+      
+      const addedCount = await batchRecordMessages(sessionId, messagesToRecord, projectPath);
+
+      // 2. Update conversation with insights
+      await updateConversationAnalysis(sessionId, insights);
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Successfully processed session insights.
+- New messages recorded: ${addedCount}
+- Insights saved: Yes (Bugs: ${insights.bugResolutions?.length || 0}, Features: ${insights.featureDevelopments?.length || 0})`,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error processing session insights: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 自动生成经验
+server.registerTool(
+  "auto-generate-experience",
+  {
+    title: "Auto-generate Experience from Conversation",
+    description:
+      "Automatically generates a coding experience from a completed conversation that successfully resolved an error. This extracts key insights and saves them for future reference.",
+    inputSchema: {
+      sessionId: z.string().describe("Session ID of the completed conversation"),
+      markConversationComplete: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Mark the conversation as completed (default: true)"),
+    },
+  },
+  async ({ sessionId, markConversationComplete }) => {
+    try {
+      // Mark conversation as complete if requested
+      if (markConversationComplete) {
+        await completeConversation(sessionId, "completed");
+      }
+
+      // Get conversation details to find ID
+      const conversation = await getConversationDetails(sessionId);
+
+      if (!conversation) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Conversation not found.",
+            },
+          ],
+        };
+      }
+
+      const experienceId = await autoGenerateExperienceFromConversation(conversation.id);
+
+      if (!experienceId) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Could not generate experience. The conversation may not meet the requirements (must be completed, have errors that were resolved).",
+            },
+          ],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Experience generated successfully! Experience ID: ${experienceId}\n\nThis experience has been saved to your knowledge base and can be searched using 'search-experiences'.`,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error generating experience: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
 async function main() {
+  // Initialize database
+  await initializeDatabase();
+
   const transportType = TRANSPORT_TYPE;
 
   if (transportType === "http") {
