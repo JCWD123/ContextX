@@ -44,7 +44,7 @@
   "homepage": "https://github.com/upstash/context7#readme",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.17.5",
-    "@prisma/client": "^6.19.0",
+    "@prisma/client": "^7.0.1",
     "@types/express": "^5.0.4",
     "commander": "^14.0.0",
     "express": "^5.1.0",
