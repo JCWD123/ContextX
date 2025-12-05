@@ -25,6 +25,7 @@ import {
   autoGenerateExperienceFromConversation,
 } from "./lib/experience-manager.js";
 import { ensureProjectConfiguration } from "./lib/project-initializer.js";
+import { DEEP_DIVE_PROMPT } from "./lib/deep-dive-prompt.js";
 import express from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Command } from "commander";
@@ -871,6 +872,49 @@ server.registerTool(
           {
             type: "text",
             text: `Error generating experience: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// 注册新的MCP工具 - 获取底层原理审计指南
+server.registerTool(
+  "get-architecture-audit-guidelines",
+  {
+    title: "Get Architecture Audit & Deep Dive Guidelines",
+    description:
+      "Retrieves the specialized 'Deep Dive' persona prompt. Call this tool when the user wants to understand the underlying principles, memory models, or OS-level behaviors of a task. It returns a structured framework for the Agent to follow.",
+    inputSchema: {
+      taskContext: z
+        .string()
+        .optional()
+        .describe("Optional context about the task to potentially customize the guidelines (currently returns standard template)."),
+    },
+  },
+  async ({ taskContext }) => {
+    try {
+      let promptText = DEEP_DIVE_PROMPT;
+      
+      if (taskContext) {
+        promptText = `Context provided: ${taskContext}\n\n${promptText}`;
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: promptText,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error retrieving guidelines: ${error}`,
           },
         ],
       };
